@@ -12,11 +12,13 @@ public:
   bool poll(PanelSettings &settings, bool mqttConnected);
 
 private:
-  // El core ESP32 exige la variante de Server::begin con puerto.
+  // Algunos cores ESP32 requieren Server::begin(uint16_t).
   class HttpServer : public EthernetServer {
   public:
     HttpServer() : EthernetServer(80) {}
-    void begin(uint16_t = 0) override { EthernetServer::begin(); }
+    using EthernetServer::begin;
+    // En otros cores esta sobrecarga no pertenece a la clase base.
+    void begin(uint16_t) { EthernetServer::begin(); }
   };
 
   HttpServer server;
