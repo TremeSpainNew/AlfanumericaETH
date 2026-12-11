@@ -135,6 +135,12 @@ void appendPreviewFont(String &html) {
   html += F("};</script>");
 }
 
+bool storeSettings(const PanelSettings &settings) {
+  Preferences preferences;
+  return preferences.begin("alfanum", false) &&
+         preferences.putBytes("settings3", &settings, sizeof(settings)) == sizeof(settings);
+}
+
 String formatStatus(const PanelSettings &settings, const MqttStatus &status) {
   using Result = MqttStatus::Result;
   String text;
@@ -163,7 +169,7 @@ String formatStatus(const PanelSettings &settings, const MqttStatus &status) {
   text += F("\nMatriz: ");
   if (status.testing) {
     text += F("prueba en curso");
-  } else if (status.glyph == ' ' || settings.brightness == 0) {
+  } else if (status.glyph == ' ' || status.brightness == 0) {
     text += F("apagada");
   } else if (status.glyph == '!') {
     text += F("flecha recta sin cifra");
@@ -218,7 +224,8 @@ void PanelWeb::reset() {
 bool PanelWeb::readHeaders() {
   if (request.startsWith("GET / HTTP/1.") || request.startsWith("GET /status HTTP/1.")) return true;
   if (!request.startsWith("POST / HTTP/1.") &&
-      !request.startsWith("POST /test HTTP/1.") && !request.startsWith("POST /preview HTTP/1.")) return false;
+      !request.startsWith("POST /test HTTP/1.") && !request.startsWith("POST /preview HTTP/1.") &&
+      !request.startsWith("POST /brightness HTTP/1.")) return false;
 
   int lineStart = request.indexOf("\r\n") + 2;
   while (lineStart < static_cast<int>(bodyStart) - 2) {
@@ -297,12 +304,36 @@ PanelWeb::Action PanelWeb::poll(PanelSettings &settings, const MqttStatus &mqttS
           } else {
             respond("400 Bad Request", "El carácter no está disponible en la fuente.");
           }
+        } else if (request.startsWith("POST /brightness ")) {
+          char number[4], saveValue[2];
+          uint32_t level;
+          const bool persist = formValue(body, "save", saveValue, sizeof(saveValue)) &&
+                               strcmp(saveValue, "1") == 0;
+          if (!formValue(body, "brightness", number, sizeof(number)) ||
+              !unsignedNumber(number, 255, level)) {
+            respond("400 Bad Request", "El brillo ha de estar entre 0 y 255.");
+          } else {
+            PanelSettings next = settings;
+            next.brightness = level;
+            if (persist && level != settings.brightness && !storeSettings(next)) {
+              respond("500 Internal Server Error", "No se pudo guardar la intensidad.");
+            } else {
+              if (persist) settings.brightness = level;
+              brightnessToApply = level;
+              action = Action::Brightness;
+              if (persist) {
+                client->print(F("HTTP/1.1 303 See Other\r\nLocation: /\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+              } else {
+                client->print(F("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"));
+              }
+            }
+          }
         } else if (save(body, settings)) {
           action = Action::Saved;
         }
         if (action == Action::Preview) {
           client->print(F("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"));
-        } else if (action != Action::None) {
+        } else if (action == Action::Saved || action == Action::Test) {
           client->print(F("HTTP/1.1 303 See Other\r\nLocation: /\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
         }
       }
@@ -341,13 +372,6 @@ bool PanelWeb::save(const String &body, PanelSettings &settings) {
     memset(next.password, 0, sizeof(next.password));
   }
 
-  if (!formValue(body, "brightness", number, sizeof(number)) ||
-      !unsignedNumber(number, 255, parsed)) {
-    respond("400 Bad Request", "El brillo ha de estar entre 0 y 255.");
-    return false;
-  }
-  next.brightness = parsed;
-
   if (!formValue(body, "matrixSize", number, sizeof(number)) ||
       !unsignedNumber(number, 16, parsed) || (parsed != 8 && parsed != 16)) {
     respond("400 Bad Request", "Selecciona un tamaño de matriz de 8×8 o 16×16.");
@@ -385,9 +409,7 @@ bool PanelWeb::save(const String &body, PanelSettings &settings) {
     indication.glyph = indication.value[0] ? (glyph[0] ? glyph[0] : ' ') : '\0';
   }
 
-  Preferences preferences;
-  if (!preferences.begin("alfanum", false) ||
-      preferences.putBytes("settings3", &next, sizeof(next)) != sizeof(next)) {
+  if (!storeSettings(next)) {
     respond("500 Internal Server Error", "No se pudieron guardar los ajustes.");
     return false;
   }
@@ -415,7 +437,17 @@ void PanelWeb::page(const PanelSettings &settings, const MqttStatus &mqttStatus)
   html += useWifi ? F(" · Wi-Fi") : F(" · Ethernet");
   html += F("</p><section><h2>Diagnóstico MQTT</h2><p id=mqtt-status>");
   escape(html, formatStatus(settings, mqttStatus).c_str());
-  html += F("</p></section><form method=post action=/><input type=hidden name=token value=\"");
+  html += F("</p></section><form id=brightness-form method=post action=/brightness>"
+            "<input type=hidden name=save value=1><input type=hidden name=token value=\"");
+  html += token;
+  html += F("\"><fieldset><legend>Intensidad de la matriz</legend>"
+            "<label>Brillo de 0 a 255 <output id=brightness-value>");
+  html += mqttStatus.brightness;
+  html += F("</output><input type=range name=brightness min=0 max=255 value=");
+  html += mqttStatus.brightness;
+  html += F("></label><button>Guardar intensidad</button>"
+            "<p id=brightness-status role=status></p></fieldset></form>"
+            "<form method=post action=/><input type=hidden name=token value=\"");
   html += token;
   html += F("\"><fieldset><legend>MQTT</legend>");
   field(html, "Dirección del broker", "broker", settings.broker, sizeof(settings.broker) - 1);
@@ -424,7 +456,7 @@ void PanelWeb::page(const PanelSettings &settings, const MqttStatus &mqttStatus)
   field(html, "Nueva contraseña", "password", "", sizeof(settings.password) - 1, "password");
   html += F("<label><input type=checkbox name=clear value=1> Borrar contraseña guardada</label>");
   field(html, "Topic", "topic", settings.topic, sizeof(settings.topic) - 1);
-  field(html, "Campo JSON (vacío para texto plano)", "json", settings.jsonField,
+  field(html, "Campo para mensajes JSON (opcional)", "json", settings.jsonField,
         sizeof(settings.jsonField) - 1);
   html += F("</fieldset><fieldset><legend>Matriz</legend>");
   html += F("<label>Tamaño<select name=matrixSize><option value=8");
@@ -439,10 +471,10 @@ void PanelWeb::page(const PanelSettings &settings, const MqttStatus &mqttStatus)
   selectField(html, "Giro del carácter", "rotation", settings.rotation, rotations, 4);
   selectField(html, "Esquina de inicio (DIN)", "corner", settings.startCorner, corners, 4);
   selectField(html, "Orden de las filas", "serpentine", settings.serpentine, layouts, 2);
-  field(html, "Brillo (0 a 255)", "brightness", String(settings.brightness).c_str(), 3);
-  html += F("<p>Los códigos I10, D10 y 10 dibujan izquierda, derecha y recta "
+  html += F("<p>El panel interpreta directamente las letras y los dígitos individuales. "
+            "Los códigos I10, D10 y 10 dibujan izquierda, derecha y recta "
             "a 10 km/h. R muestra la flecha recta sola y Apagada apaga la matriz. "
-            "La fuente admite velocidades hasta 90 en pasos de 10. Las correspondencias de la tabla tienen prioridad.</p>"
+            "La fuente admite velocidades hasta 90 en pasos de 10. La tabla permite personalizar una indicación y tiene prioridad.</p>"
             "<p>Usa 0–9, A–Z o un código de símbolo. Deja vacío el carácter para apagar la matriz con ese valor. Pulsa Probar en una fila para enviar el carácter sin guardar.</p>"
             "<table><thead><tr><th>Valor MQTT</th><th>Carácter y vista previa</th></tr></thead><tbody>");
   unsigned int row = 0;
@@ -479,6 +511,21 @@ void PanelWeb::page(const PanelSettings &settings, const MqttStatus &mqttStatus)
             "token:field.form.elements.token.value,glyph:field.value}),signal:AbortSignal.timeout(3000)});"
             "if(!r.ok)throw Error();previewStatus.textContent='Prueba enviada a la matriz';}"
             "catch{previewStatus.textContent='No se pudo iniciar la prueba';}finally{draw();}});}"
+            "const brightnessForm=document.getElementById('brightness-form');"
+            "const intensity=brightnessForm.elements.brightness;"
+            "let intensityTimer,intensityRequest=Promise.resolve();"
+            "intensity.addEventListener('input',()=>{"
+            "document.getElementById('brightness-value').value=intensity.value;"
+            "clearTimeout(intensityTimer);"
+            "intensityTimer=setTimeout(()=>{const value=intensity.value;"
+            "intensityRequest=intensityRequest.then(async()=>{"
+            "const feedback=document.getElementById('brightness-status');"
+            "try{const r=await fetch('/brightness',{method:'POST',body:new URLSearchParams({"
+            "token:brightnessForm.elements.token.value,brightness:value}),signal:AbortSignal.timeout(3000)});"
+            "if(!r.ok)throw Error();feedback.textContent='';}"
+            "catch{feedback.textContent='No se pudo aplicar la intensidad';}});},160);});"
+            "brightnessForm.addEventListener('submit',e=>{e.preventDefault();clearTimeout(intensityTimer);"
+            "intensityRequest.then(()=>brightnessForm.submit());});"
             "const statusBox=document.getElementById('mqtt-status');"
             "async function refresh(){try{const r=await fetch('/status',{cache:'no-store',"
             "signal:AbortSignal.timeout(3000)});if(!r.ok)throw Error();statusBox.textContent=await r.text();}"

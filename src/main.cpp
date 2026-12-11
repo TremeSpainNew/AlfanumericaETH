@@ -79,6 +79,15 @@ void show(char glyph) {
   matrix.show();
 }
 
+void showTestCorner(uint8_t step) {
+  matrix.clear();
+  const uint8_t last = settings.matrixSize - 1;
+  const uint8_t x = step == 1 || step == 2 ? last : 0;
+  const uint8_t y = step >= 2 ? last : 0;
+  matrix.setPixelColor(pixelIndex(x, y), Config::color);
+  matrix.show();
+}
+
 void updateDisplay() {
   if (testStep == testFinished) {
     show(mqttGlyph);
@@ -106,12 +115,7 @@ void updateDisplay() {
   } else if (step == 4) {
     show('R');
   } else {
-    matrix.clear();
-    const uint8_t last = settings.matrixSize - 1;
-    const uint8_t x = step == 1 || step == 2 ? last : 0;
-    const uint8_t y = step >= 2 ? last : 0;
-    matrix.setPixelColor(pixelIndex(x, y), Config::color);
-    matrix.show();
+    showTestCorner(step);
   }
 }
 
@@ -135,7 +139,13 @@ void onMessage(char *, uint8_t *payload, unsigned int length) {
   mqttStatus.truncated = false;
   StaticJsonDocument<512> document;
   const char *value = reinterpret_cast<const char *>(payload);
-  if (settings.jsonField[0]) {
+  // Las indicadoras publican texto plano; las señales también pueden enviar JSON.
+  unsigned int first = 0;
+  while (first < length && (payload[first] == ' ' || payload[first] == '\t' ||
+                            payload[first] == '\r' || payload[first] == '\n')) {
+    ++first;
+  }
+  if (settings.jsonField[0] && first < length && payload[first] == '{') {
     const auto error = deserializeJson(document, payload, length);
     JsonString field = document[settings.jsonField].as<JsonString>();
     if (error || field.isNull()) {
@@ -165,7 +175,13 @@ void onMessage(char *, uint8_t *payload, unsigned int length) {
     }
   }
   mqttGlyph = directionalSpeedGlyph(value, length);
-  if (mqttGlyph != ' ' || (length == 7 && memcmp(value, "Apagada", 7) == 0)) {
+  if (mqttGlyph == ' ' && length == 1) {
+    char character = value[0];
+    if (character >= 'a' && character <= 'z') character -= 'a' - 'A';
+    if (panelGlyphIndex(character) >= 0) mqttGlyph = character;
+  }
+  if (mqttGlyph != ' ' ||
+      (length == 7 && (memcmp(value, "Apagada", 7) == 0 || memcmp(value, "Apagado", 7) == 0))) {
     mqttStatus.result = MqttStatus::Result::Mapped;
   }
 }
@@ -285,6 +301,7 @@ void loop() {
     mqttStatus.connected = mqttConnected;
     mqttStatus.testing = testStep != testFinished;
     mqttStatus.glyph = mqttGlyph;
+    mqttStatus.brightness = matrix.getBrightness();
     const auto action = web.poll(settings, mqttStatus);
     if (action == PanelWeb::Action::Saved) {
       mqttStatus = MqttStatus{};
@@ -294,6 +311,15 @@ void loop() {
       applyMatrixSettings();
       mqtt.setServer(settings.broker, settings.port);
       lastMqttAttempt = millis() - retryInterval;
+    } else if (action == PanelWeb::Action::Brightness) {
+      matrix.setBrightness(web.requestedBrightness());
+      if (testStep < 4) {
+        showTestCorner(testStep);
+      } else {
+        const char previousGlyph = displayed;
+        displayed = '\0';
+        show(previousGlyph);
+      }
     } else if (action == PanelWeb::Action::Test) {
       testStartedAt = millis();
       testStep = 0xFF;

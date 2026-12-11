@@ -14,6 +14,7 @@ struct MqttStatus {
   bool connected = false;
   bool testing = false;
   char glyph = ' ';
+  uint8_t brightness = 0;
 };
 
 class PanelWeb {
@@ -21,7 +22,8 @@ public:
   void begin(bool wifi);
   void end();
   bool busy() { return client != nullptr; }
-  enum class Action { None, Saved, Test, Preview };
+  enum class Action { None, Saved, Test, Preview, Brightness };
+  uint8_t requestedBrightness() const { return brightnessToApply; }
   char previewGlyph() const { return glyphToPreview; }
   Action poll(PanelSettings &settings, const MqttStatus &mqttStatus);
 
@@ -46,6 +48,7 @@ private:
   unsigned int contentLength = 0;
   uint32_t startedAt = 0;
   String token;
+  uint8_t brightnessToApply = 0;
   char glyphToPreview = ' ';
 
   void reset();
