@@ -20,6 +20,17 @@ struct PanelSettingsV1 {
   };
 };
 
-struct PanelSettings : PanelSettingsV1 {
+struct PanelSettingsV2 : PanelSettingsV1 {
   uint8_t matrixSize = 8;
+};
+
+struct PanelSettings : PanelSettingsV2 {
+  uint8_t rotation = 2;  // Cuartos de vuelta en sentido horario.
+  uint8_t startCorner = 0;  // Bit 0: derecha. Bit 1: abajo.
+  uint8_t serpentine = 0;
+
+  bool validLayout() const {
+    return (matrixSize == 8 || matrixSize == 16) &&
+           rotation < 4 && startCorner < 4 && serpentine < 2;
+  }
 };

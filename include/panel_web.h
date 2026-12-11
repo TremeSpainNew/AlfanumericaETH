@@ -1,15 +1,29 @@
 #pragma once
 
 #include <Ethernet.h>
+#include <WiFi.h>
 
 #include "panel_settings.h"
 
+struct MqttStatus {
+  enum class Result { Waiting, Mapped, Unmapped, Invalid };
+  Result result = Result::Waiting;
+  uint32_t receivedAt = 0;
+  char value[97] = {};
+  bool truncated = false;
+  bool connected = false;
+  bool testing = false;
+  char glyph = ' ';
+};
+
 class PanelWeb {
 public:
-  void begin();
-  void reset();
-  bool busy() { return static_cast<bool>(client); }
-  bool poll(PanelSettings &settings, bool mqttConnected);
+  void begin(bool wifi);
+  void end();
+  bool busy() { return client != nullptr; }
+  enum class Action { None, Saved, Test, Preview };
+  char previewGlyph() const { return glyphToPreview; }
+  Action poll(PanelSettings &settings, const MqttStatus &mqttStatus);
 
 private:
   // Algunos cores ESP32 requieren Server::begin(uint16_t).
@@ -21,16 +35,23 @@ private:
     void begin(uint16_t) { EthernetServer::begin(); }
   };
 
-  HttpServer server;
-  EthernetClient client;
+  HttpServer ethernetServer;
+  WiFiServer wifiServer{80};
+  EthernetClient ethernetClient;
+  WiFiClient wifiClient;
+  Client *client = nullptr;
+  bool useWifi = false;
   String request;
   unsigned int bodyStart = 0;
   unsigned int contentLength = 0;
   uint32_t startedAt = 0;
   String token;
+  char glyphToPreview = ' ';
 
+  void reset();
   bool readHeaders();
-  bool save(PanelSettings &settings);
-  void page(const PanelSettings &settings, bool mqttConnected);
-  void respond(const char *status, const char *body);
+  bool save(const String &body, PanelSettings &settings);
+  void page(const PanelSettings &settings, const MqttStatus &mqttStatus);
+  void respond(const char *status, const char *body,
+               const char *contentType = "text/html; charset=utf-8");
 };

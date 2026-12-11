@@ -91,9 +91,100 @@ void field(String &html, const char *label, const char *name, const char *value,
   input(html, name, value, limit, type);
   html += F("</label>");
 }
+void selectField(String &html, const char *label, const char *name, uint8_t selected,
+                 const char *const *options, uint8_t count) {
+  html += F("<label>");
+  html += label;
+  html += F("<select name=");
+  html += name;
+  html += '>';
+  for (uint8_t i = 0; i < count; ++i) {
+    html += F("<option value=");
+    html += i;
+    if (i == selected) html += F(" selected");
+    html += '>';
+    html += options[i];
+    html += F("</option>");
+  }
+  html += F("</select></label>");
 }
 
-void PanelWeb::begin() {
+bool validGlyph(char glyph) {
+  return !glyph || glyph == ' ' || panelGlyphIndex(glyph) >= 0 ||
+         isWhiteSymbol(glyph) || glyph == '!';
+}
+
+void appendPreviewFont(String &html) {
+  // Cada fila de ocho píxeles se envía como dos cifras hexadecimales.
+  constexpr char hex[] = "0123456789abcdef";
+  html += F("<script>const font={");
+  for (uint8_t glyph = '!'; glyph <= '~'; ++glyph) {
+    if (!validGlyph(glyph)) continue;
+    html += glyph; // Código numérico como clave de JavaScript.
+    html += F(":\"");
+    for (uint8_t y = 0; y < 8; ++y) {
+      uint8_t row = 0;
+      for (uint8_t x = 0; x < 8; ++x) {
+        if (panelSymbolPixel(glyph, x, y)) row |= 0x80 >> x;
+      }
+      html += hex[row >> 4];
+      html += hex[row & 15];
+    }
+    html += F("\",");
+  }
+  html += F("};</script>");
+}
+
+String formatStatus(const PanelSettings &settings, const MqttStatus &status) {
+  using Result = MqttStatus::Result;
+  String text;
+  if (!settings.broker[0] || !settings.topic[0]) {
+    text = F("MQTT sin configurar");
+  } else {
+    text = status.connected ? F("MQTT conectado") : F("MQTT desconectado");
+  }
+
+  if (status.result == Result::Waiting) {
+    text += F("\nA la espera del primer mensaje");
+  } else {
+    text += F("\nÚltimo mensaje hace ");
+    text += (millis() - status.receivedAt) / 1000;
+    text += F(" s");
+    if (status.result == Result::Invalid) {
+      text += F(" · JSON inválido o campo ausente/no textual");
+    } else {
+      text += F("\nÚltimo valor: ");
+      text += status.value[0] ? status.value : "(vacío)";
+      if (status.truncated) text += F("…");
+      if (status.result == Result::Unmapped) text += F(" · sin correspondencia");
+    }
+  }
+
+  text += F("\nMatriz: ");
+  if (status.testing) {
+    text += F("prueba en curso");
+  } else if (status.glyph == ' ' || settings.brightness == 0) {
+    text += F("apagada");
+  } else if (status.glyph == '!') {
+    text += F("flecha recta sin cifra");
+  } else if (isSpeedArrow(status.glyph)) {
+    const bool straight = status.glyph >= 'u';
+    const bool right = !straight && status.glyph >= 'k';
+    text += straight ? F("recta") : (right ? F("derecha") : F("izquierda"));
+    text += ' ';
+    const char first = straight ? 'u' : (right ? 'k' : 'a');
+    text += (status.glyph - first) * 10;
+    text += F(" km/h");
+  } else {
+    text += status.glyph;
+  }
+  return text;
+}
+
+}
+
+void PanelWeb::begin(bool wifi) {
+  useWifi = wifi;
   if (!token.length()) {
     char value[17];
     snprintf(value, sizeof(value), "%08lx%08lx",
@@ -101,19 +192,33 @@ void PanelWeb::begin() {
              static_cast<unsigned long>(esp_random()));
     token = value;
   }
-  if (!server) server.begin();
+  if (useWifi) {
+    wifiServer.begin();
+  } else if (!ethernetServer) {
+    ethernetServer.begin();
+  }
+}
+
+void PanelWeb::end() {
+  reset();
+  if (useWifi) wifiServer.end();
 }
 
 void PanelWeb::reset() {
-  client.stop();
+  if (client) {
+    client->stop();
+    client = nullptr;
+  }
+
   request = "";
   bodyStart = 0;
   contentLength = 0;
 }
 
 bool PanelWeb::readHeaders() {
-  if (request.startsWith("GET / HTTP/1.")) return true;
-  if (!request.startsWith("POST / HTTP/1.")) return false;
+  if (request.startsWith("GET / HTTP/1.") || request.startsWith("GET /status HTTP/1.")) return true;
+  if (!request.startsWith("POST / HTTP/1.") &&
+      !request.startsWith("POST /test HTTP/1.") && !request.startsWith("POST /preview HTTP/1.")) return false;
 
   int lineStart = request.indexOf("\r\n") + 2;
   while (lineStart < static_cast<int>(bodyStart) - 2) {
@@ -133,65 +238,92 @@ bool PanelWeb::readHeaders() {
   return contentLength != 0;
 }
 
-bool PanelWeb::poll(PanelSettings &settings, bool mqttConnected) {
+PanelWeb::Action PanelWeb::poll(PanelSettings &settings, const MqttStatus &mqttStatus) {
   if (!client) {
-    client = server.accept();
-    if (!client) return false;
-    client.setConnectionTimeout(150);
+    if (useWifi) {
+      wifiClient = wifiServer.accept();
+      if (!wifiClient) return Action::None;
+      client = &wifiClient;
+    } else {
+      ethernetClient = ethernetServer.accept();
+      if (!ethernetClient) return Action::None;
+      ethernetClient.setConnectionTimeout(150);
+      client = &ethernetClient;
+    }
     startedAt = millis();
   }
 
   if (millis() - startedAt >= requestTimeout) {
     reset();
-    return false;
+    return Action::None;
   }
 
-  for (unsigned int count = 0; count < 256 && client.available(); ++count) {
-    const int byte = client.read();
+  for (unsigned int count = 0; count < 256 && client->available(); ++count) {
+    const int byte = client->read();
     if (byte < 0) break;
     if (!request.concat(static_cast<char>(byte))) {
       reset();
-      return false;
+      return Action::None;
     }
     if (!bodyStart && request.endsWith("\r\n\r\n")) {
       bodyStart = request.length();
       if (!readHeaders()) {
         respond("400 Bad Request", "Petición no válida.");
         reset();
-        return false;
+        return Action::None;
       }
     }
     if (bodyStart && request.length() == bodyStart + contentLength) {
-      const bool changed = contentLength && save(settings);
+      Action action = Action::None;
       if (!contentLength) {
-        page(settings, mqttConnected);
-      } else if (changed) {
-        client.print(F("HTTP/1.1 303 See Other\r\nLocation: /\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+        if (request.startsWith("GET /status ")) {
+          respond("200 OK", formatStatus(settings, mqttStatus).c_str(), "text/plain; charset=utf-8");
+        } else {
+          page(settings, mqttStatus);
+        }
+      } else {
+        const String body = request.substring(bodyStart);
+        char submittedToken[17];
+        if (!formValue(body, "token", submittedToken, sizeof(submittedToken)) ||
+            token != submittedToken) {
+          respond("403 Forbidden", "Abre de nuevo la página de configuración.");
+        } else if (request.startsWith("POST /test ")) {
+          action = Action::Test;
+        } else if (request.startsWith("POST /preview ")) {
+          char glyph[2];
+          if (formValue(body, "glyph", glyph, sizeof(glyph)) && validGlyph(glyph[0])) {
+            glyphToPreview = glyph[0] ? glyph[0] : ' ';
+            action = Action::Preview;
+          } else {
+            respond("400 Bad Request", "El carácter no está disponible en la fuente.");
+          }
+        } else if (save(body, settings)) {
+          action = Action::Saved;
+        }
+        if (action == Action::Preview) {
+          client->print(F("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"));
+        } else if (action != Action::None) {
+          client->print(F("HTTP/1.1 303 See Other\r\nLocation: /\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+        }
       }
       reset();
-      return changed;
+      return action;
     }
     if (!bodyStart && request.length() >= maxHeaders) {
       respond("431 Request Header Fields Too Large", "Cabeceras demasiado grandes.");
       reset();
-      return false;
+      return Action::None;
     }
   }
 
-  if (!client.connected() && !client.available()) reset();
-  return false;
+  if (!client->connected() && !client->available()) reset();
+  return Action::None;
 }
 
-bool PanelWeb::save(PanelSettings &settings) {
-  const String body = request.substring(bodyStart);
+bool PanelWeb::save(const String &body, PanelSettings &settings) {
   PanelSettings next = settings;
-  char submittedToken[17], password[sizeof(next.password)], number[6];
+  char password[sizeof(next.password)], number[6];
   uint32_t parsed;
-  if (!formValue(body, "token", submittedToken, sizeof(submittedToken)) ||
-      token != submittedToken) {
-    respond("403 Forbidden", "Abre de nuevo la página de configuración.");
-    return false;
-  }
   if (!formValue(body, "broker", next.broker, sizeof(next.broker)) ||
       !formValue(body, "topic", next.topic, sizeof(next.topic)) ||
       !formValue(body, "user", next.user, sizeof(next.user)) ||
@@ -223,6 +355,22 @@ bool PanelWeb::save(PanelSettings &settings) {
   }
   next.matrixSize = parsed;
 
+  if (!formValue(body, "rotation", number, sizeof(number)) || !unsignedNumber(number, 3, parsed)) {
+    respond("400 Bad Request", "Selecciona un giro válido.");
+    return false;
+  }
+  next.rotation = parsed;
+  if (!formValue(body, "corner", number, sizeof(number)) || !unsignedNumber(number, 3, parsed)) {
+    respond("400 Bad Request", "Selecciona una esquina de inicio válida.");
+    return false;
+  }
+  next.startCorner = parsed;
+  if (!formValue(body, "serpentine", number, sizeof(number)) || !unsignedNumber(number, 1, parsed)) {
+    respond("400 Bad Request", "Selecciona un orden de filas válido.");
+    return false;
+  }
+  next.serpentine = parsed;
+
   unsigned int row = 0;
   for (auto &indication : next.indications) {
     char valueName[8], glyphName[8], glyph[2];
@@ -230,8 +378,7 @@ bool PanelWeb::save(PanelSettings &settings) {
     snprintf(glyphName, sizeof(glyphName), "glyph%u", row++);
     if (!formValue(body, valueName, indication.value, sizeof(indication.value)) ||
         !formValue(body, glyphName, glyph, sizeof(glyph)) ||
-        (glyph[0] && glyph[0] != ' ' && panelGlyphIndex(glyph[0]) < 0 &&
-         !isWhiteSymbol(glyph[0]) && glyph[0] != '!')) {
+        !validGlyph(glyph[0])) {
       respond("400 Bad Request", "Usa un dígito, una letra A–Z o un código de símbolo del panel por fila.");
       return false;
     }
@@ -240,7 +387,7 @@ bool PanelWeb::save(PanelSettings &settings) {
 
   Preferences preferences;
   if (!preferences.begin("alfanum", false) ||
-      preferences.putBytes("settings2", &next, sizeof(next)) != sizeof(next)) {
+      preferences.putBytes("settings3", &next, sizeof(next)) != sizeof(next)) {
     respond("500 Internal Server Error", "No se pudieron guardar los ajustes.");
     return false;
   }
@@ -248,20 +395,27 @@ bool PanelWeb::save(PanelSettings &settings) {
   return true;
 }
 
-void PanelWeb::page(const PanelSettings &settings, bool mqttConnected) {
+void PanelWeb::page(const PanelSettings &settings, const MqttStatus &mqttStatus) {
   String html;
-  html.reserve(4500);
+  html.reserve(8000);
   html += F("<!doctype html><html lang=es><meta charset=utf-8>"
             "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
             "<title>Alfanumérica Ethernet</title><style>"
             "body{font:16px system-ui;margin:2rem auto;padding:0 1rem;max-width:42rem;color:#17233b;background:#f4f6fa}"
             "fieldset{border:1px solid #c5cedd;border-radius:8px;margin:1.2rem 0;padding:1rem;background:#fff}"
             "label{display:block;margin:.6rem 0}input:not([type=checkbox]),select{display:block;box-sizing:border-box;width:100%;padding:.55rem;border:1px solid #8997ae;border-radius:4px;font:inherit}"
-            "table{width:100%;text-align:left}td+td{width:7rem}button{background:#183c73;color:white;padding:.7rem 1rem;border:0;border-radius:5px;font:inherit}"
+            "table{width:100%;text-align:left}td+td{width:10rem}button{background:#183c73;color:white;padding:.7rem 1rem;border:0;border-radius:5px;font:inherit}"
+            ".glyph-input{display:flex;align-items:center;gap:.45rem}"
+            ".glyph-input input{width:2.5rem;flex:none;text-align:center}"
+            ".glyph-input canvas{width:24px;height:24px;image-rendering:pixelated;background:#17233b;border-radius:3px}"
+            ".glyph-input button{padding:.35rem .5rem}.glyph-input button:disabled{opacity:.5}"
+            "#mqtt-status{white-space:pre-wrap;overflow-wrap:anywhere}"
             "</style><h1>Alfanumérica Ethernet</h1><p>IP ");
-  html += Ethernet.localIP().toString();
-  html += mqttConnected ? F(" · MQTT conectado") : F(" · MQTT desconectado");
-  html += F("</p><form method=post action=/><input type=hidden name=token value=\"");
+  html += (useWifi ? WiFi.localIP() : Ethernet.localIP()).toString();
+  html += useWifi ? F(" · Wi-Fi") : F(" · Ethernet");
+  html += F("</p><section><h2>Diagnóstico MQTT</h2><p id=mqtt-status>");
+  escape(html, formatStatus(settings, mqttStatus).c_str());
+  html += F("</p></section><form method=post action=/><input type=hidden name=token value=\"");
   html += token;
   html += F("\"><fieldset><legend>MQTT</legend>");
   field(html, "Dirección del broker", "broker", settings.broker, sizeof(settings.broker) - 1);
@@ -278,9 +432,19 @@ void PanelWeb::page(const PanelSettings &settings, bool mqttConnected) {
   html += F(">8×8</option><option value=16");
   if (settings.matrixSize == 16) html += F(" selected");
   html += F(">16×16</option></select></label>");
+  const char *const rotations[] = {"0°", "90°", "180°", "270°"};
+  const char *const corners[] = {"Superior izquierda", "Superior derecha",
+                                 "Inferior izquierda", "Inferior derecha"};
+  const char *const layouts[] = {"Progresivas", "Zigzag"};
+  selectField(html, "Giro del carácter", "rotation", settings.rotation, rotations, 4);
+  selectField(html, "Esquina de inicio (DIN)", "corner", settings.startCorner, corners, 4);
+  selectField(html, "Orden de las filas", "serpentine", settings.serpentine, layouts, 2);
   field(html, "Brillo (0 a 255)", "brightness", String(settings.brightness).c_str(), 3);
-  html += F("<p>Usa 0–9, A–Z o un código de símbolo. Deja vacío el carácter para apagar la matriz con ese valor.</p>"
-            "<table><thead><tr><th>Valor MQTT</th><th>Carácter</th></tr></thead><tbody>");
+  html += F("<p>Los códigos I10, D10 y 10 dibujan izquierda, derecha y recta "
+            "a 10 km/h. R muestra la flecha recta sola y Apagada apaga la matriz. "
+            "La fuente admite velocidades hasta 90 en pasos de 10. Las correspondencias de la tabla tienen prioridad.</p>"
+            "<p>Usa 0–9, A–Z o un código de símbolo. Deja vacío el carácter para apagar la matriz con ese valor. Pulsa Probar en una fila para enviar el carácter sin guardar.</p>"
+            "<table><thead><tr><th>Valor MQTT</th><th>Carácter y vista previa</th></tr></thead><tbody>");
   unsigned int row = 0;
   for (const auto &indication : settings.indications) {
     char valueName[8], glyphName[8], glyph[] = {indication.glyph, '\0'};
@@ -288,26 +452,56 @@ void PanelWeb::page(const PanelSettings &settings, bool mqttConnected) {
     snprintf(glyphName, sizeof(glyphName), "glyph%u", row++);
     html += F("<tr><td>");
     input(html, valueName, indication.value, sizeof(indication.value) - 1);
-    html += F("</td><td>");
+    html += F("</td><td><div class=glyph-input>");
     input(html, glyphName, glyph, 1);
-    html += F("</td></tr>");
+    html += F("<canvas width=8 height=8 aria-hidden=true></canvas>"
+              "<button type=button>Probar</button></div></td></tr>");
   }
-  html += F("</tbody></table></fieldset><button>Guardar ajustes</button></form></html>");
+  html += F("</tbody></table><p id=preview-status role=status></p></fieldset><button>Guardar ajustes</button></form>"
+            "<form method=post action=/test><input type=hidden name=token value=\"");
+  html += token;
+  html += F("\"><p>Guarda los ajustes antes de probar. La prueba ilumina las esquinas "
+            "en sentido horario desde la superior izquierda y termina con una R.</p>"
+            "<button>Probar matriz</button></form>");
+  appendPreviewFont(html);
+  html += F("<script>const previewStatus=document.getElementById('preview-status');"
+            "for(const row of document.querySelectorAll('.glyph-input')){"
+            "const field=row.querySelector('input'),button=row.querySelector('button'),"
+            "canvas=row.querySelector('canvas'),ctx=canvas.getContext('2d');"
+            "function draw(){const glyph=field.value,bits=font[glyph.charCodeAt(0)];"
+            "button.disabled=glyph!==''&&glyph!==' '&&!bits;"
+            "ctx.clearRect(0,0,8,8);ctx.fillStyle='#ffb000';"
+            "if(bits)for(let y=0;y<8;y++){const line=parseInt(bits.slice(y*2,y*2+2),16);"
+            "for(let x=0;x<8;x++)if(line&(128>>x))ctx.fillRect(x,y,1,1);}}"
+            "field.addEventListener('input',draw);draw();"
+            "button.addEventListener('click',async()=>{button.disabled=true;"
+            "try{const r=await fetch('/preview',{method:'POST',body:new URLSearchParams({"
+            "token:field.form.elements.token.value,glyph:field.value}),signal:AbortSignal.timeout(3000)});"
+            "if(!r.ok)throw Error();previewStatus.textContent='Prueba enviada a la matriz';}"
+            "catch{previewStatus.textContent='No se pudo iniciar la prueba';}finally{draw();}});}"
+            "const statusBox=document.getElementById('mqtt-status');"
+            "async function refresh(){try{const r=await fetch('/status',{cache:'no-store',"
+            "signal:AbortSignal.timeout(3000)});if(!r.ok)throw Error();statusBox.textContent=await r.text();}"
+            "catch{statusBox.textContent='Sin respuesta del panel';}setTimeout(refresh,2000);}"
+            "setTimeout(refresh,2000);</script></html>");
   respond("200 OK", html.c_str());
 }
 
-void PanelWeb::respond(const char *status, const char *body) {
-  client.print(F("HTTP/1.1 "));
-  client.println(status);
-  client.print(F("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n"
+void PanelWeb::respond(const char *status, const char *body, const char *contentType) {
+  client->print(F("HTTP/1.1 "));
+  client->println(status);
+  client->print(F("Content-Type: "));
+  client->println(contentType);
+  client->print(F("Cache-Control: no-store\r\n"
                  "Connection: close\r\nContent-Length: "));
   const size_t length = strlen(body);
-  client.println(length);
-  client.println();
+  client->println(length);
+  client->println();
   for (size_t offset = 0; offset < length;) {
     // Ethernet corta las escrituras mayores que el buffer TX del W5500.
     const size_t chunk = min(static_cast<size_t>(1024), length - offset);
-    if (client.write(reinterpret_cast<const uint8_t *>(body + offset), chunk) != chunk) break;
-    offset += chunk;
+    const size_t written = client->write(reinterpret_cast<const uint8_t *>(body + offset), chunk);
+    if (!written) break;
+    offset += written;
   }
 }

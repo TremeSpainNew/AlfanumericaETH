@@ -75,6 +75,29 @@ inline bool panelSymbolPixel(char c, uint8_t x, uint8_t y) {
 
 // Indicadora de velocidad con flecha, representación reducida 8x8.
 // a..j: izquierda; k..t: derecha; u..~: recto (0..90 km/h).
+// El enclavamiento publica D/I con velocidad, un número para recta o R sin cifra.
+inline char directionalSpeedGlyph(const char *value, unsigned int length) {
+  if (!length) return ' ';
+  char firstGlyph = 'u';
+
+  switch (value[0]) {
+    case 'I': firstGlyph = 'a'; break;
+    case 'D': firstGlyph = 'k'; break;
+    case 'R':
+      if (length == 1) return '!';
+      break;
+    default:
+      if (value[0] < '0' || value[0] > '9') return ' ';
+      return (length == 2 && value[1] == '0') ? 'u' + (value[0] - '0') : ' ';
+  }
+
+  if (length != 2 && length != 3) return ' ';
+  if (value[1] < '0' || value[1] > '9') return ' ';
+  if (length == 3 ? value[2] != '0' : value[1] != '0') return ' ';
+
+  return firstGlyph + (value[1] - '0');
+}
+
 inline bool isSpeedArrow(char c) { return (c >= 'a' && c <= '~'); }
 inline bool isWhiteSymbol(char c) { return isSpeedArrow(c) || c == '@' || c == '#' || c == '$' || c == '%'; }
 inline bool speedArrowPixel(char c, uint8_t x, uint8_t y) {
