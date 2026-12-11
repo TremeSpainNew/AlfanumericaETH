@@ -473,7 +473,7 @@ void PanelWeb::page(const PanelSettings &settings, const MqttStatus &mqttStatus)
   selectField(html, "Orden de las filas", "serpentine", settings.serpentine, layouts, 2);
   html += F("<p>El panel interpreta directamente las letras y los dígitos individuales. "
             "Los códigos I10, D10 y 10 dibujan izquierda, derecha y recta "
-            "a 10 km/h. R muestra la flecha recta sola y Apagada apaga la matriz. "
+            "con la velocidad completa. R muestra la flecha recta sola y Apagada apaga la matriz. "
             "La fuente admite velocidades hasta 90 en pasos de 10. La tabla permite personalizar una indicación y tiene prioridad.</p>"
             "<p>Usa 0–9, A–Z o un código de símbolo. Deja vacío el carácter para apagar la matriz con ese valor. Pulsa Probar en una fila para enviar el carácter sin guardar.</p>"
             "<table><thead><tr><th>Valor MQTT</th><th>Carácter y vista previa</th></tr></thead><tbody>");

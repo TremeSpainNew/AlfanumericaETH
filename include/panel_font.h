@@ -62,7 +62,7 @@ constexpr uint8_t AGUJA_FONT[4][8] = {
   {0x3C,0x42,0x81,0xE7,0xE7,0x81,0x42,0x3C}
 };
 // Flecha vertical ascendente, sin cifra de velocidad.
-constexpr uint8_t ARROW_UP_FONT[8] = {0x18,0x3C,0x7E,0xDB,0x18,0x18,0x18,0x18};
+constexpr uint8_t ARROW_UP_FONT[8] = {0x18,0x3C,0x7E,0x5A,0x18,0x18,0x18,0x18};
 inline bool speedArrowPixel(char c, uint8_t x, uint8_t y);
 inline bool panelSymbolPixel(char c, uint8_t x, uint8_t y) {
   if (c == '!') return x < 8 && y < 8 && (ARROW_UP_FONT[y] & (0x80 >> x));
@@ -105,23 +105,22 @@ inline bool speedArrowPixel(char c, uint8_t x, uint8_t y) {
   const bool straight = c >= 'u';
   const bool right = !straight && c >= 'k';
   const uint8_t digit = straight ? c - 'u' : (right ? c - 'k' : c - 'a');
-  // Dígito 3x5 en zona inferior izquierda (derecha para flecha izquierda).
-  static const uint8_t digits[10][5] = {
+  // La flecha ocupa las tres primeras filas, encima de la velocidad.
+  if (y < 3) {
+    if (straight) {
+      constexpr uint8_t arrow[] = {0x18, 0x3C, 0x18};
+      return arrow[y] & (0x80 >> x);
+    }
+    constexpr uint8_t leftArrow[] = {0xE0, 0xC0, 0xA0};
+    return leftArrow[y] & (right ? (1 << x) : (0x80 >> x));
+  }
+
+  // Dos cifras 3×5 separadas por una columna. La velocidad cero usa una cifra.
+  static constexpr uint8_t digits[10][5] = {
     {7,5,5,5,7},{2,6,2,2,7},{7,1,7,4,7},{7,1,7,1,7},{5,5,7,1,1},
     {7,4,7,1,7},{7,4,7,5,7},{7,1,1,1,1},{7,5,7,5,7},{7,5,7,1,7}
   };
-  const uint8_t digitX = (right || straight) ? 0 : 5;
-  if (y >= 3 && x >= digitX && x < digitX + 3)
-    if (digits[digit][y-3] & (4 >> (x-digitX))) return true;
-  // Flecha recta ascendente en la mitad derecha de la matriz.
-  if (straight) return (x == 6 && y <= 5) || (y == 0 && x >= 4 && x <= 7) || (y == 1 && (x == 5 || x == 7));
-  // Flecha diagonal ascendente con punta en el extremo superior.
-  if (right) {
-    return (x == 4 && y == 3) || (x == 5 && y == 2) || (x == 6 && y == 1) ||
-           (x == 7 && y == 0) || (x == 5 && y == 0) || (x == 6 && y == 0) ||
-           (x == 7 && y == 1) || (x == 7 && y == 2);
-  }
-  return (x == 3 && y == 3) || (x == 2 && y == 2) || (x == 1 && y == 1) ||
-         (x == 0 && y == 0) || (x == 1 && y == 0) || (x == 2 && y == 0) ||
-         (x == 0 && y == 1) || (x == 0 && y == 2);
+  if (digit == 0) return x >= 2 && x < 5 && (digits[0][y - 3] & (4 >> (x - 2)));
+  if (x < 3) return digits[digit][y - 3] & (4 >> x);
+  return x >= 4 && x < 7 && (digits[0][y - 3] & (4 >> (x - 4)));
 }
