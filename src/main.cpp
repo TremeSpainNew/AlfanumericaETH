@@ -7,10 +7,16 @@
 #include <Preferences.h>
 #include <SPI.h>
 #include <WiFi.h>
+#include <esp_idf_version.h>
 
 #include "config.h"
 #include "panel_font.h"
 #include "panel_web.h"
+
+#if ESP_IDF_VERSION_MAJOR >= 5
+// NeoPixel genera en la pila 24 KiB de símbolos RMT para 256 LED RGB.
+SET_LOOP_TASK_STACK_SIZE(36 * 1024)
+#endif
 
 namespace {
 constexpr uint32_t retryInterval = 5000;
@@ -181,7 +187,8 @@ void retryMqtt() {
 void setup() {
   Serial.begin(115200);
   Preferences preferences;
-  if (preferences.begin("alfanum", true)) {
+  // Abre en escritura para crear el espacio de ajustes en el primer arranque.
+  if (preferences.begin("alfanum", false)) {
     PanelSettings saved;
     if (preferences.getBytesLength("settings3") == sizeof(saved) &&
         preferences.getBytes("settings3", &saved, sizeof(saved)) == sizeof(saved) &&
